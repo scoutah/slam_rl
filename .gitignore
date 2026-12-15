@@ -5,6 +5,7 @@ log/
 # Tracked: worlds/train_8, results, final RL weights + snapshots + training log
 worlds/*
 !worlds/train_8/
+!worlds/eval_8/
 rl_data/*
 !rl_data/agent.pt
 !rl_data/mixer.pt

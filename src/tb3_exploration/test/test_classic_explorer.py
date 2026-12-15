@@ -12,6 +12,7 @@ from rclpy.task import Future
 from rclpy.time import Time
 
 from tb3_exploration.multi_robot_explorer import ClassicExplorer
+from tb3_slam.frontier_utils import world_to_grid
 from tb3_slam.multi_robot_explorer import (
     candidates_for_robot,
     frontier_analysis,
@@ -329,3 +330,64 @@ def test_episode_file_end_stops_ranking_without_marking_failures(explorer, tmp_p
     assert node._round is None
     assert not any(io.goal_active for io in node._robots.values())
     assert not any(node._failed.values())
+
+
+def test_goal_behind_a_still_uncertain_doorway_is_not_cancelled(explorer):
+    # A doorway reads UNCERTAIN until the robot crosses it. Nav2 plans through
+    # it, so an active goal behind it must survive (only a wall cancels it).
+    node, boundary = explorer
+    boundary.positions.pop('r2')
+    node._decide()
+    _finish_plans(node)
+    io = node._robots['r1']
+    handle = _Handle()
+    io.nav_client.requests[0].response.set_result(handle)
+    goal_cell = world_to_grid(io.current_goal.x, io.current_goal.y, node._latest_map)
+    robot_cell = world_to_grid(*boundary.positions['r1'], node._latest_map)
+    grid = np.asarray(node._latest_map.data, dtype=np.int8).reshape(40, 120)
+    door = (robot_cell[1] + goal_cell[1]) // 2
+    grid[5:35, door - 1:door + 2] = 50
+    node._latest_map.data = grid.ravel().tolist()
+    node._decide()
+    assert io.goal_active and not handle.cancelled
+
+
+def test_failed_targets_are_retried_after_the_failure_memory(explorer):
+    node, boundary = explorer
+    node._failed['r1'].append((1.0, 1.0, 0.0))
+    assert node._was_failed('r1', 1.1, 1.0, now=30.0)
+    assert not node._was_failed('r1', 2.0, 1.0, now=30.0)
+    assert not node._was_failed('r1', 1.1, 1.0, now=61.0)
+    assert not node._failed['r1']
+
+
+def test_long_trip_gets_a_timeout_budget_that_grows_with_its_route(explorer):
+    # 45 s cover only ~7 m at the robots' real speed; a 12 m route on the
+    # 12 x 12 m world must not be cancelled while the robot keeps moving.
+    node, boundary = explorer
+    boundary.positions.pop('r2')
+    node._decide()
+    planner = node._robots['r1'].path_client
+    count = 0
+    while count < len(planner.requests):
+        planner.finish_plan(count, length=12.0)
+        count += 1
+    io = node._robots['r1']
+    assert io.goal_active and io.goal_allowance == pytest.approx(120.0)
+    io.nav_client.requests[0].response.set_result(_Handle())
+    x, y = boundary.positions['r1']
+    for t in range(5, 116, 5):          # keeps moving 0.5 m every 5 s
+        boundary.seconds = float(t)
+        boundary.positions['r1'] = (x, y + t / 10.0)
+        node._supervise_goals()
+    assert io.goal_active
+    boundary.seconds = 125.0
+    boundary.positions['r1'] = (x, y + 12.5)
+    node._supervise_goals()
+    assert not io.goal_active
+
+
+def test_short_trip_keeps_the_fixed_timeout(explorer):
+    node, _ = explorer
+    goal = SimpleNamespace(x=1.0, y=0.0, path_len=None)
+    assert node.goal_allowance(goal, (0.0, 0.0)) == 45.0

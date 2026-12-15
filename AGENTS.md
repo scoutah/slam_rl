@@ -47,7 +47,9 @@ Three ament_python packages in `src/`; per-file index in the README code map.
 
 **Launch** (`sim_slam.launch.py`): world generated in an `OpaqueFunction` (skipped if env
 `SLAM_WORLD_FILE` is set) → gz server (+GUI unless headless) + `/clock` bridge → per robot `r1`, `r2`, in
-parallel: spawn, bridge, `cmd_vel_relay`, RSP (2 s), Cartographer (5 s), startup spin (6 s, 12.5 sim-s).
+parallel: spawn, bridge, `cmd_vel_relay`, RSP (2 s), Cartographer (5 s), startup spin (`startup_spin`,
+12.5 sim-s, starts only after the robot's first `/<ns>/map` – turning before Cartographer's first scan
+rotated `<ns>/map` against the yaw-free spawn offset and filled the merged map with diagonal ghost walls).
 **Nav2 comes up strictly one robot after the other**: r1's at 6 s, r2's when r1's `nav2_gate` exits.
 Under load Fast DDS drops lifecycle `change_state` replies ("failed to send response"), and Nav2's
 `lifecycle_manager` then waits forever (r2 stuck in "Configuring …", even serialised). So there is **no
@@ -74,7 +76,9 @@ robot's own `<ns>/map` frame. Nav2's global costmap (`static_layer`) and `bt_nav
 
 **Map merging** (`map_merging.py` + `map_merger.py`): each `/<ns>/map` is placed by its origin plus the
 robot's spawn pose onto one fixed-extent grid (world +1 m, 0.05 m, frame `map`) and fused by per-cell
-priority. Offsets are fixed, so inter-robot Cartographer drift is not corrected (acceptable for short
+priority over the *current* robot maps; the previous merge survives where they now say UNKNOWN or only
+UNCERTAIN (Cartographer wall cells hover around the threshold), so only a fresh FREE (or WALL) observation
+replaces it – walls are not permanent; frozen transient walls (teammates, scans after a bump) used to seal doors. Offsets are fixed, so inter-robot Cartographer drift is not corrected (acceptable for short
 8/12 m episodes – state it in the paper). Teammates look like walls, so `clear_robot_footprints` frees each
 robot's current 0.22 m disc.
 
@@ -82,7 +86,10 @@ robot's current 0.22 m disc.
 `-1` unknown. A **frontier = FREE cell with an UNCERTAIN cardinal neighbour** and no wall within a 5×5
 window (intentionally *not* "next to −1" – Cartographer's probability map), found by BFS; groups are
 8-connected, tiny and "wall-sandwich" groups are dropped as phantoms. Goal per group: FREE cell nearest
-the group mean; if not footprint-safe/reachable (`GOAL_CLEARANCE_M` 0.22 m) it is popped outward from the
+the group mean; if not footprint-safe/reachable (`GOAL_CLEARANCE_M` 0.22 m: no wall in the square around
+it, reached over known non-wall cells – UNCERTAIN is passable like in Nav2's trinary costmap, since grey
+once-seen streaks otherwise cut rooms seen through a door into strips and pin goals to the threshold;
+goal cells themselves are FREE) it is popped outward from the
 frontier line; if that fails (tight space) the first reachable cell on the robot's shortest FREE-cell path
 (8-connected Dijkstra with a wall-proximity penalty mimicking Nav2 inflation); no path → no goal. A goal
 closer than `MIN_GOAL_GRID_DIST` (15 cells) to the robot is replaced by a viewpoint (≥15 cells away, ≤2 m
@@ -91,14 +98,18 @@ from the target, wall-free line of sight) or dropped. `grid_to_world` uses a **0
 
 **Explorer base + methods** (`tb3_slam/multi_robot_explorer.py::MultiRobotExplorerNode`): owns all ROS I/O –
 merged `/map`, robot poses, dispatch to `/<ns>/navigate_to_pose`, goal supervision (cancel after
-`goal_timeout` 45 s or `no_progress_timeout` 8 s without `progress_step` 0.1 m), escalating `_recover`
+`goal_timeout` 45 s – stretched to route / `goal_min_speed` 0.1 m/s for long trips (Nav2 path length or
+1.5 × straight line; a flat 45 s timed out every far 12 × 12 m frontier) – or `no_progress_timeout` 8 s
+without `progress_step` 0.1 m), escalating `_recover`
 (clear costmaps → back up 0.3 m → spin 90°, repeating until a goal succeeds; no new goal meanwhile), Nav2
 path-cost cache, frontier markers on `/frontiers_viz` (only with a subscriber). Every 2 s `_decide` calls
 `select_goals(merged_map, [RobotState]) -> {ns: Goal|None}` (`None` = leave the robot). Helpers:
 `candidates_for(robot)` and `path_cost(robot, x, y)`. When the episode file appears the base stops
 re-tasking and cancels goals.
 - `ClassicExplorer` overrides `_decide` (serial Nav2 path checks per robot, greedy cost-utility
-  assignment, rival discount).
+  assignment, rival discount). The assignment itself honours `min_goal_separation` (else `_dispatch`
+  drops the pick and the robot idles); failed targets are skipped for `failure_memory` 60 sim-s; an
+  active goal is cancelled only if its cell turns into a wall (Nav2/watchdog handle the rest).
 - `RLExplorer` overrides `select_goals`: **QMIX, CTDE**. Idle robots decide in fixed order on a local
   observation (5 features) with one shared agent net; teammates' goals are communicated as intents and
   candidates near them are dropped, so nothing is double-booked. The global state (4 features) feeds only

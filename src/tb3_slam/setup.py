@@ -34,6 +34,7 @@ setup(
             'episode_manager = tb3_slam.episode_manager:main',
             'map_merger = tb3_slam.map_merger:main',
             'nav2_gate = tb3_slam.nav2_gate:main',
+            'startup_spin = tb3_slam.startup_spin:main',
             'tf_relay = tb3_slam.tf_relay:main',
         ],
     },

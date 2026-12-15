@@ -61,8 +61,9 @@ CARTOGRAPHER_LUA = 'turtlebot3_lds_2d.lua'
 # explorer launches (OnProcessExit countdown) the instant the last gate exits,
 # i.e. when both stacks are active — no fixed explorer delay.
 #
-# Pre-Nav2 nodes use short fixed timers (no lifecycle race): RSP at 2 s,
-# Cartographer at 5 s, startup spin at 6 s; r1 Nav2 at 6 s, r2 once r1 is active.
+# Pre-Nav2 nodes use short fixed timers: RSP at 2 s, Cartographer at 5 s (with the
+# startup-spin node, which turns only after the robot's first map); r1 Nav2 at 6 s,
+# r2 once r1 is active.
 GATE_TIMEOUT_S = 120.0  # nav2_gate gives up (exit 1) if Nav2 never comes up
 
 
@@ -151,8 +152,8 @@ def robot_stack(ns: str, spawn: tuple[float, float], configs: dict[str, str],
     """Build one robot's simulation stack inside namespace ``ns``.
 
     Returns ``(pre_nav2_actions, nav2)``: the pre-Nav2 actions start immediately
-    (spawn + bridge + cmd_vel_relay now; RSP @2 s, Cartographer @5 s, startup
-    spin @6 s via short fixed timers — these have no lifecycle race). The ``nav2``
+    (spawn + bridge + cmd_vel_relay now; RSP @2 s, Cartographer and the startup
+    spin node @5 s – the spin itself waits for the robot's first map). The ``nav2``
     GroupAction is returned separately so ``launch_world`` can serialise the two
     robots' Nav2 bringups behind readiness gates instead of starting it here.
     """
@@ -221,20 +222,22 @@ def robot_stack(ns: str, spawn: tuple[float, float], configs: dict[str, str],
         output='log',
     )
 
-    # Publishes TwistStamped for 12.5 sim-seconds (125 msgs @10 Hz, 0.5 rad/s ≈
-    # one turn) so Cartographer can map free cells before the explorer looks for
-    # frontiers. --use-sim-time keeps it one turn regardless of the sim speed.
-    startup_spin = ExecuteProcess(
-        cmd=[
-            'ros2', 'topic', 'pub',
-            '--use-sim-time',
-            '--rate', '10',
-            '--times', '125',
-            topic(ns, 'cmd_vel'),
-            'geometry_msgs/msg/TwistStamped',
-            f"{{header: {{frame_id: {frame(ns, 'base_link')}}}, twist: {{angular: {{z: 0.5}}}}}}",
-        ],
+    # One in-place turn (125 msgs @10 Hz sim time, 0.5 rad/s) so Cartographer
+    # maps free cells before the explorer looks for frontiers. It starts only
+    # after the robot's first /<ns>/map, i.e. after Cartographer anchored
+    # <ns>/map at the (still unrotated) spawn pose – see startup_spin.py.
+    startup_spin = Node(
+        package='tb3_slam',
+        executable='startup_spin',
+        name='startup_spin',
+        namespace=ns,
         output='log',
+        parameters=[{
+            'use_sim_time': use_sim_time,
+            'map_topic': topic(ns, 'map'),
+            'cmd_vel_topic': topic(ns, 'cmd_vel'),
+            'frame_id': frame(ns, 'base_link'),
+        }],
     )
 
     # nav2_slim.launch.py (our trimmed bringup) does not push the namespace
@@ -276,8 +279,7 @@ def robot_stack(ns: str, spawn: tuple[float, float], configs: dict[str, str],
             bridge,
             cmd_vel_relay,
             TimerAction(period=2.0, actions=[robot_state_publisher]),
-            TimerAction(period=5.0, actions=[cartographer, occupancy_grid]),
-            TimerAction(period=6.0, actions=[startup_spin]),
+            TimerAction(period=5.0, actions=[cartographer, occupancy_grid, startup_spin]),
         ],
         nav2,
     )

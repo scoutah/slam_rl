@@ -88,7 +88,25 @@ def test_free_robot_can_leave_incompletely_mapped_current_footprint():
     assert goal is not None
     assert goal in _reachable(grid, robot)
     r, c = goal
-    assert np.all(grid[r - 5:r + 6, c - 5:c + 6] == 0)
+    assert grid[r, c] == 0
+    assert np.all(grid[r - 5:r + 6, c - 5:c + 6] < 75)
+
+
+def test_uncertain_streak_does_not_cut_off_the_room_behind_a_door():
+    """Grey once-seen streaks in a room seen through a door are passable.
+
+    Cartographer leaves bands of UNCERTAIN cells where rays grazed the door
+    jambs. They split the FREE space behind the door into strips narrower
+    than the footprint; the goal must still land in that room (Nav2 plans
+    through uncertain cells), not on the threshold in front of the door.
+    """
+    grid = _rooms(20)
+    # Streak across room B, leaving only a FREE gap narrower than the footprint.
+    grid[10:66, 70:73] = 50
+    goal = find_centroid([(row, 88) for row in range(25, 56)], grid, (40, 15))
+    assert goal is not None
+    assert goal[1] > 73
+    assert grid[goal] == 0
 
 
 def test_start_in_long_narrow_corridor_does_not_jump_to_another_safe_region():

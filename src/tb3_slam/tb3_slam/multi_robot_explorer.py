@@ -191,6 +191,8 @@ class _RobotIO:
     current_goal: Goal | None = None
     dispatch_pos: tuple[float, float] | None = None
     dispatch_time: float | None = None
+    # Sim seconds this goal may take (see MultiRobotExplorerNode.goal_allowance).
+    goal_allowance: float = math.inf
     last_progress_pos: tuple[float, float] | None = None
     last_progress_time: float | None = None
     # Consecutive stalled goals without a success; drives the escalating recovery.
@@ -210,6 +212,9 @@ class MultiRobotExplorerNode(Node):
         self.declare_parameter('map_frame', MERGED_MAP_FRAME)
         self.declare_parameter('decision_period', 2.0)
         self.declare_parameter('goal_timeout', 45.0)
+        # Slowest average speed (m/s) still accepted on long trips: a goal may
+        # take max(goal_timeout, route / goal_min_speed) sim seconds.
+        self.declare_parameter('goal_min_speed', 0.1)
         self.declare_parameter('no_progress_timeout', 8.0)
         self.declare_parameter('progress_step', 0.1)
         self.declare_parameter('min_progress', 0.2)
@@ -228,6 +233,9 @@ class MultiRobotExplorerNode(Node):
         self._episode_file: str = self.get_parameter('episode_file').value
         self._map_frame: str = self.get_parameter('map_frame').value
         self._goal_timeout: float = self.get_parameter('goal_timeout').value
+        self._goal_min_speed: float = self.get_parameter('goal_min_speed').value
+        if not math.isfinite(self._goal_min_speed) or self._goal_min_speed <= 0:
+            raise ValueError('goal_min_speed must be finite and positive')
         self._no_progress_timeout: float = self.get_parameter('no_progress_timeout').value
         self._progress_step: float = self.get_parameter('progress_step').value
         self._min_progress: float = self.get_parameter('min_progress').value
@@ -604,6 +612,7 @@ class MultiRobotExplorerNode(Node):
         io.current_goal = goal
         io.dispatch_pos = robot_pos
         io.dispatch_time = now
+        io.goal_allowance = self.goal_allowance(goal, robot_pos)
         io.last_progress_pos = robot_pos
         io.last_progress_time = now
         io.goal_generation += 1
@@ -624,6 +633,21 @@ class MultiRobotExplorerNode(Node):
         future.add_done_callback(
             lambda f, ns=io.ns, g=generation: self._on_goal_response(f, ns, g)
         )
+
+    def goal_allowance(self, goal: Goal, robot_pos: tuple[float, float] | None) -> float:
+        """Sim seconds a goal may take before it is cancelled as ``TIMEOUT``.
+
+        A fixed 45 s capped trips at roughly 7 m of path at the robots' real
+        average speed, so on 12 x 12 m every far frontier timed out (a size
+        bias for both methods). The budget therefore grows with the route: the
+        Nav2 path length if the strategy knows it, else 1.5 x the straight
+        line. Stalls are still caught after ``no_progress_timeout``.
+        """
+        route = goal.path_len
+        if route is None or not math.isfinite(route) or route <= 0:
+            route = (1.5 * math.hypot(goal.x - robot_pos[0], goal.y - robot_pos[1])
+                     if robot_pos is not None else 0.0)
+        return max(self._goal_timeout, route / self._goal_min_speed)
 
     def _on_goal_response(self, future: Future, ns: str, generation: int) -> None:
         io = self._robots[ns]
@@ -712,7 +736,7 @@ class MultiRobotExplorerNode(Node):
                 pos is not None and io.last_progress_time is not None
                 and now - io.last_progress_time >= self._no_progress_timeout
             )
-            if stalled or elapsed > self._goal_timeout:
+            if stalled or elapsed > io.goal_allowance:
                 reason = 'NO PROGRESS' if stalled else 'TIMEOUT'
                 self.get_logger().warning(
                     f'[{io.ns}] {reason} after {elapsed:.0f}s{self._stall_context(io, pos)}')

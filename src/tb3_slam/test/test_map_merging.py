@@ -58,6 +58,24 @@ def test_wall_still_overrides_previously_free_cell():
     assert second[0, 0] == 100, 'a real wall must still override free'
 
 
+def test_transient_wall_clears_once_every_robot_sees_the_cell_free():
+    # A teammate passing by (or a scan inserted with a bad pose) leaves a wall
+    # in one robot's map; once that map reports the cell free again, the merged
+    # map must follow instead of keeping the wall forever (sealed doorways).
+    walled = fuse_grids(_spec(), [(np.array([[100, 100, 100]], np.int8), 0.0, 0.0, RES)])
+    later = np.array([[0, 50, UNKNOWN]], np.int8)
+    merged = fuse_grids(_spec(), [(later, 0.0, 0.0, RES)], base=walled)
+    # Only FREE clears it; a wall cell that merely reads UNCERTAIN stays a wall.
+    assert merged[0, :3].tolist() == [0, 100, 100]
+
+
+def test_wall_in_one_current_map_still_beats_free_in_the_other():
+    walled = fuse_grids(_spec(), [(np.array([[100]], np.int8), 0.0, 0.0, RES)])
+    layers = [(np.array([[0]], np.int8), 0.0, 0.0, RES),
+              (np.array([[100]], np.int8), 0.0, 0.0, RES)]
+    assert fuse_grids(_spec(), layers, base=walled)[0, 0] == 100
+
+
 def test_base_shape_mismatch_is_rejected():
     bad_base = np.full((3, 3), UNKNOWN, np.int8)
     with pytest.raises(ValueError):

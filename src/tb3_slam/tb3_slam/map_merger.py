@@ -37,8 +37,9 @@ class MapMerger(Node):
         world_size = float(self.get_parameter('world_size').value)
         self._spec = merged_grid_spec(world_size)
         self._maps: dict[str, OccupancyGrid] = {}
-        # Persistent merged state: the fusion is stateful so a cell confirmed FREE
-        # once is not lost when Cartographer later reports it UNKNOWN/UNCERTAIN.
+        # Persistent merged state: a cell confirmed FREE once is not lost when
+        # Cartographer later reports it UNKNOWN/UNCERTAIN; a wall is cleared
+        # only by a later FREE observation (see fuse_grids).
         self._merged: np.ndarray | None = None
         self._tf_buffer = Buffer()
         self._setup_tf_listeners()

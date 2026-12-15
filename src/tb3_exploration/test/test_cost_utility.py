@@ -89,3 +89,27 @@ def test_rival_gap_prefers_target_in_own_area_over_teammates_area():
 def test_rival_gap_still_assigns_when_nothing_else_is_left():
     only = Bid('r1', (2, 2), 4.0, frozenset(range(50)), frozenset([(2, 2)]), rival_gap=9.0)
     assert greedy_assignment([only], 0.1, 3.5) == [only]
+
+
+def test_target_near_a_teammate_goal_yields_to_the_next_compatible_one():
+    # The best bid lies 1 m (10 cells) from the teammate's active goal; the
+    # dispatcher would drop it, so the robot must get its runner-up instead.
+    near_teammate = _bid('r2', (10, 20), 1.0, range(100))
+    elsewhere = _bid('r2', (40, 40), 3.0, range(100, 130))
+    assert greedy_assignment(
+        [near_teammate, elsewhere], 0.1, 1.0,
+        reserved_goals=frozenset([(10, 10)]), min_separation=1.5,
+    ) == [elsewhere]
+
+
+def test_targets_chosen_in_one_round_keep_the_separation():
+    first = _bid('r1', (10, 10), 1.0, range(100))
+    close = _bid('r2', (10, 15), 1.0, range(100, 200))
+    far = _bid('r2', (30, 30), 2.0, range(200, 260))
+    assert greedy_assignment([first, close, far], 0.1, 1.0, min_separation=1.5) == [first, far]
+    assert greedy_assignment([first, close, far], 0.1, 1.0) == [first, close]
+
+
+def test_separation_must_be_finite_and_non_negative():
+    with pytest.raises(ValueError):
+        greedy_assignment([], 0.1, 1.0, min_separation=-1.0)

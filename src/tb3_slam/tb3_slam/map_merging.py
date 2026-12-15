@@ -84,17 +84,21 @@ def fuse_grids(spec: GridSpec,
     cell); parts outside the merged grid are clipped.
 
     ``base`` is the previous merged grid (same ``spec``); when given, the merge is
-    stateful and keeps every cell it already knew unless a higher-priority
-    observation replaces it. Pass ``None`` for a fresh (stateless) merge.
+    stateful. The layers are fused on their own first; the previous value
+    survives where they now say UNKNOWN or only UNCERTAIN (Cartographer's wall
+    cells hover around the wall threshold, and once-free cells must not turn
+    grey again), so only a fresh FREE or WALL observation replaces it. A WALL is
+    therefore not permanent: once no robot map reports it as wall and one
+    reports it FREE, it is cleared. Permanent walls froze transient returns –
+    teammates passing by, scans inserted with a wrong pose after a bump – into
+    the map, which sealed doorways (no goal, "exhausted") and kept those cells
+    out of the coverage count. Pass ``None`` for a stateless merge.
     """
-    if base is None:
-        merged = np.full((spec.height, spec.width), UNKNOWN, dtype=np.int8)
-    else:
-        if base.shape != (spec.height, spec.width):
-            raise ValueError(
-                f'base shape {base.shape} does not match spec {(spec.height, spec.width)}'
-            )
-        merged = base.astype(np.int8, copy=True)
+    merged = np.full((spec.height, spec.width), UNKNOWN, dtype=np.int8)
+    if base is not None and base.shape != (spec.height, spec.width):
+        raise ValueError(
+            f'base shape {base.shape} does not match spec {(spec.height, spec.width)}'
+        )
     merged_prio = _priority(merged)
 
     for data, origin_x, origin_y, resolution in layers:
@@ -119,4 +123,8 @@ def fuse_grids(spec: GridSpec,
         take = src_prio > tgt_prio
         target[take] = source[take]
         tgt_prio[take] = src_prio[take]
+    if base is not None:
+        base_prio = _priority(base)
+        keep = (merged_prio == 0) | ((merged_prio == 1) & (base_prio >= 2))
+        merged[keep] = base[keep]
     return merged

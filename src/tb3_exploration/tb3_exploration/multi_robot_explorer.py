@@ -12,6 +12,7 @@ from tb3_slam.frontier_utils import (
     grid_to_world,
     MIN_GOAL_GRID_DIST,
     reachable_goal_cells,
+    WALL_MIN,
     world_to_grid,
 )
 from tb3_slam.information_gain import visible_information
@@ -34,9 +35,13 @@ class ClassicExplorer(MultiRobotExplorerNode):
         self._beta = self.declare_parameter('utility_beta', 0.2).value
         self._gamma = self.declare_parameter('utility_gamma', 0.3).value
         self._ranking_timeout = self.declare_parameter('ranking_timeout', 8.0).value
+        # Sim seconds a failed target stays excluded for that robot.
+        self._failure_memory = self.declare_parameter('failure_memory', 60.0).value
         if any(not math.isfinite(v) or v <= 0 for v in (
-                self._sensor_radius, self._alpha, self._beta, self._ranking_timeout)):
-            raise ValueError('sensor radius, utility weights and ranking timeout must be positive')
+                self._sensor_radius, self._alpha, self._beta, self._ranking_timeout,
+                self._failure_memory)):
+            raise ValueError('sensor radius, utility weights, ranking timeout and '
+                             'failure memory must be positive')
         if not math.isfinite(self._gamma) or self._gamma < 0:
             raise ValueError('utility_gamma must be finite and non-negative')
         self._round = None
@@ -46,6 +51,7 @@ class ClassicExplorer(MultiRobotExplorerNode):
         self._confirmed = []
         self._failed = {ns: [] for ns in self._robots}
         self._assigned_frontiers = {}
+        self._last_report = {}
 
     def _decide(self) -> None:
         if self._coverage_done or self._latest_map is None:
@@ -55,14 +61,14 @@ class ClassicExplorer(MultiRobotExplorerNode):
         for io in self._robots.values():
             if not io.goal_active or io.current_goal is None:
                 continue
-            pos = self._robot_pos(io)
-            if pos is None:
-                continue
+            # Only a target that is now mapped as a wall is hopeless. Re-checking
+            # footprint-safe FREE reachability here cancelled goals Nav2 was
+            # still driving to (doorways read UNCERTAIN until crossed, and the
+            # check changes with the robot's own position); a truly unreachable
+            # goal ends through Nav2 or the no-progress watchdog instead.
             target = world_to_grid(io.current_goal.x, io.current_goal.y, msg)
-            reachable = reachable_goal_cells(
-                grid, world_to_grid(*pos, msg), math.ceil(GOAL_CLEARANCE_M / msg.info.resolution))
-            if target is None or not reachable[target]:
-                self._cancel_goal(io, 'target no longer reachable on merged map')
+            if target is None or grid[target] >= WALL_MIN:
+                self._cancel_goal(io, 'target is now occupied on merged map')
         now = self.get_clock().now().nanoseconds * 1e-9
         if self._round is not None:
             if now - self._round_started >= self._ranking_timeout:
@@ -78,8 +84,11 @@ class ClassicExplorer(MultiRobotExplorerNode):
             if (io.goal_active or io.recovering or pos is None
                     or not io.path_client.server_is_ready()):
                 continue
-            candidates = [c for c in candidates_for_robot(
-                self._round_map, RobotState(ns, *pos)) if not self._was_failed(ns, c.x, c.y)]
+            found = candidates_for_robot(self._round_map, RobotState(ns, *pos))
+            candidates = [c for c in found if not self._was_failed(ns, c.x, c.y, now)]
+            if not candidates:
+                self._report(ns, f'no candidates: all {len(found)} frontier goals failed recently'
+                             if found else 'no candidates: no reachable frontier goal')
             if candidates:
                 # Short plans first so a slow planner still yields useful verified pairs.
                 candidates.sort(key=lambda c: (math.hypot(c.x - pos[0], c.y - pos[1]), c.cell))
@@ -163,8 +172,9 @@ class ClassicExplorer(MultiRobotExplorerNode):
         self._round_generation += 1
         self._round = None
         if timed_out:
+            now = self.get_clock().now().nanoseconds * 1e-9
             for ns, candidate in self._planning_candidates.items():
-                self._failed[ns].append((candidate.x, candidate.y))
+                self._failed[ns].append((candidate.x, candidate.y, now))
         self._planning_candidates.clear()
         for handle in self._pending_plans.values():
             if handle is not None:
@@ -183,13 +193,14 @@ class ClassicExplorer(MultiRobotExplorerNode):
                     grid, cell, resolution, self._sensor_radius)
             return information[cell]
 
-        covered, reserved = set(), set()
+        covered, reserved, goal_cells = set(), set(), set()
         for ns, io in self._robots.items():
             if io.goal_active and io.current_goal is not None:
                 cell = world_to_grid(io.current_goal.x, io.current_goal.y, msg)
                 if cell is not None:
                     covered.update(visible(cell))
                     reserved.add(cell)
+                    goal_cells.add(cell)
                 for point in self._assigned_frontiers.get(ns, ()):
                     frontier_cell = world_to_grid(*point, msg)
                     if frontier_cell is not None:
@@ -232,7 +243,17 @@ class ClassicExplorer(MultiRobotExplorerNode):
         chosen = greedy_assignment(
             bids, resolution, self._sensor_radius, alpha=self._alpha, beta=self._beta,
             gamma=self._gamma,
-            reserved_information=frozenset(covered), reserved_frontiers=frozenset(reserved))
+            reserved_information=frozenset(covered), reserved_frontiers=frozenset(reserved),
+            # Two cells of margin: the dispatcher measures the same rule in
+            # world coordinates, which differ from cell centres by rounding.
+            reserved_goals=frozenset(goal_cells),
+            min_separation=self._min_goal_separation + 2 * resolution)
+        assigned = {bid.robot for bid in chosen}
+        for ns in self._round_starts:
+            if ns not in assigned:
+                own = [b for b in bids if b.robot == ns]
+                self._report(ns, f'no assignment: {sum(c[0] == ns for c in self._confirmed)} '
+                                 f'Nav2-confirmed, {len(own)} usable bids')
         for bid in chosen:
             candidate = targets[bid.robot, bid.cell]
             self._assigned_frontiers[bid.robot] = [grid_to_world(c, msg) for c in bid.frontier]
@@ -241,15 +262,27 @@ class ClassicExplorer(MultiRobotExplorerNode):
                 f'path={bid.path_length:.2f}m '
                 f'gain={len(bid.information - covered) * resolution**2:.2f}m2')
             covered.update(bid.information)
+            self._last_report.pop(bid.robot, None)
             self._dispatch(self._robots[bid.robot], Goal(
                 candidate.x, candidate.y, candidate.group_size, bid.path_length), poses[bid.robot])
 
-    def _was_failed(self, ns, x, y) -> bool:
-        return any(math.hypot(x - gx, y - gy) < 0.4 for gx, gy in self._failed[ns])
+    def _was_failed(self, ns, x, y, now) -> bool:
+        # Failures expire: a frontier that failed while its doorway was still
+        # mapped as uncertain is often fine later, and a permanent blacklist
+        # left robots without candidates ("exhausted") until their next success.
+        self._failed[ns] = [f for f in self._failed[ns] if now - f[2] < self._failure_memory]
+        return any(math.hypot(x - gx, y - gy) < 0.4 for gx, gy, _ in self._failed[ns])
 
     def _remember_failure(self, io) -> None:
         if io.current_goal is not None:
-            self._failed[io.ns].append((io.current_goal.x, io.current_goal.y))
+            now = self.get_clock().now().nanoseconds * 1e-9
+            self._failed[io.ns].append((io.current_goal.x, io.current_goal.y, now))
+
+    def _report(self, ns, text) -> None:
+        """Log a robot's ranking status only when it changes (it repeats every cycle)."""
+        if self._last_report.get(ns) != text:
+            self._last_report[ns] = text
+            self.get_logger().info(f'[rank] {ns}: {text}')
 
     def _cancel_goal(self, io, reason) -> None:
         # Goals cut short by the episode end (coverage or episode_manager's

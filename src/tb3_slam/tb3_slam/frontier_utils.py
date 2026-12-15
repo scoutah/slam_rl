@@ -213,13 +213,19 @@ def reachable_goal_cells(
     robot_grid_pos: tuple[int, int] | None,
     clearance_cells: int = 5,
 ) -> np.ndarray:
-    """Return cells reachable over FREE space with footprint clearance.
+    """Return FREE goal cells reachable with footprint clearance.
 
-    Erode known-free space by a conservative square before the cardinal BFS.
-    This removes narrow corridors as well as unsafe goals. Unknown/uncertain
-    cells and the map boundary are obstacles. A FREE robot may leave its
-    currently occupied footprint over FREE cells while that neighbourhood is
-    still being mapped; every returned goal lies in the eroded region.
+    A cell is clear when no WALL, UNKNOWN or out-of-map cell lies in the
+    surrounding square of ``clearance_cells``; the BFS (cardinal) moves over
+    clear cells only, so narrow corridors and unsafe goals are removed. UNCERTAIN
+    cells count as passable here, like in Nav2's trinary costmap: Cartographer
+    leaves grey streaks of once-seen cells through rooms that are seen through a
+    door, and treating them as obstacles split the free space behind the door
+    into strips too narrow for the footprint, so every goal for that room was
+    pulled back to the threshold and the robot never entered. Goals themselves
+    must still be FREE. A FREE robot may leave its currently occupied footprint
+    over passable cells while that neighbourhood is still being mapped; every
+    returned goal lies in the eroded region.
     """
     rows, cols = grid.shape
     reachable = np.zeros(grid.shape, dtype=bool)
@@ -229,6 +235,8 @@ def reachable_goal_cells(
     if not (0 <= sr < rows and 0 <= sc < cols):
         return reachable
     free = (grid >= 0) & (grid <= FREE_MAX)
+    passable = (grid >= 0) & (grid < WALL_MIN)
+    not_wall = grid < WALL_MIN
     # Seed the BFS from the robot cell if it is FREE, else from its FREE
     # neighbours in a small window. A robot can spawn on a cell that reads as
     # wall/uncertain (e.g. the south wall bleeding into its footprint under the
@@ -246,16 +254,17 @@ def reachable_goal_cells(
     if not seeds:
         return reachable
     radius = max(0, clearance_cells)
-    padded = np.pad(free, radius, constant_values=False)
-    safe = free.copy()
+    padded = np.pad(not_wall, radius, constant_values=False)
+    clear = passable.copy()
     for dr in range(2 * radius + 1):
         for dc in range(2 * radius + 1):
-            safe &= padded[dr:dr + rows, dc:dc + cols]
-    traversable = safe.copy()
+            clear &= padded[dr:dr + rows, dc:dc + cols]
+    safe = clear & free
+    traversable = clear.copy()
     for seed_r, seed_c in seeds:
         r0, r1 = max(0, seed_r - radius), min(rows, seed_r + radius + 1)
         c0, c1 = max(0, seed_c - radius), min(cols, seed_c + radius + 1)
-        traversable[r0:r1, c0:c1] |= free[r0:r1, c0:c1]
+        traversable[r0:r1, c0:c1] |= passable[r0:r1, c0:c1]
     queue = deque()
     for seed in seeds:
         if not reachable[seed]:

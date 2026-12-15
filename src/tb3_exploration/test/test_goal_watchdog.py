@@ -164,7 +164,7 @@ def test_queued_goal_is_rechecked_in_latest_map(explorer, monkeypatch, changed):
     latest.info.width = 70
     grid = np.zeros((40, 70), dtype=np.int8)
     if changed == 'disconnected':
-        grid[:, 25:30] = 50
+        grid[:, 25:30] = -1     # unseen band; uncertain cells would be passable
     elif changed in ('origin_shift', 'shifted_free'):
         latest.info.origin.position.x = -0.5
         if changed == 'origin_shift':

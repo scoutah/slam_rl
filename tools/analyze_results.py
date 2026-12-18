@@ -4,6 +4,8 @@
 Per (method, world size): completion time (mean/std/median over *completed*
 episodes), success rate, and the headline RL/classic completion-time ratio per
 size plus its change from the in-distribution size to the unseen one.
+Completion time is ``explore_s`` (episode duration minus spin-up, i.e. from the
+first dispatched goal); ``--time elapsed`` uses the full ``elapsed_s`` instead.
 Stdlib only; plots are written when matplotlib is available.
 Usage: ``python3 tools/analyze_results.py results/*classic*.csv results/*rl-eval*.csv``.
 """
@@ -37,8 +39,19 @@ def distribution_of(size: float) -> str:
     return 'ID' if abs(size - TRAIN_SIZE) < 1e-6 else 'OOD'
 
 
-def load_episodes(paths: list[str]) -> tuple[list[dict], int]:
-    """Read all CSVs; return episode dicts and the number of unusable rows."""
+TIME_COLUMNS = {'explore': 'explore_s', 'elapsed': 'elapsed_s'}
+TIME_LABELS = {'explore': 'from first goal, without spin-up', 'elapsed': 'launch to episode end'}
+_time_label = TIME_LABELS['explore']   # set by main() for table/plot captions
+
+
+def load_episodes(paths: list[str], time: str = 'explore') -> tuple[list[dict], int]:
+    """Read all CSVs; return episode dicts and the number of unusable rows.
+
+    ``time`` selects the completion-time column (see ``TIME_COLUMNS``). A row
+    without it is unusable if it succeeded (no time to report); a failed row
+    is kept for the success rate with a NaN time.
+    """
+    column = TIME_COLUMNS[time]
     episodes: list[dict] = []
     skipped = 0
     for path in paths:
@@ -46,15 +59,19 @@ def load_episodes(paths: list[str]) -> tuple[list[dict], int]:
             for row in csv.DictReader(f, delimiter=';'):
                 try:
                     size = float(row['world_size'])
+                    success = is_success(row['reason'])
+                    raw = (row.get(column) or '').strip()
+                    if not raw and success:
+                        raise ValueError(f'no {column}')
                     episodes.append({
                         'file': Path(path).name,
                         'mode': row['mode'].strip(),
                         'world_size': size,
                         'distribution': (row.get('distribution') or '').strip()
                         or distribution_of(size),
-                        'success': is_success(row['reason']),
+                        'success': success,
                         'reason': row['reason'].strip(),
-                        'elapsed_s': float(row['elapsed_s']),
+                        'time_s': float(raw) if raw else float('nan'),
                     })
                 except (KeyError, TypeError, ValueError):
                     skipped += 1
@@ -76,7 +93,7 @@ def summarise(episodes: list[dict]) -> list[dict]:
                   key=lambda k: (k[1], k[0]))
     for mode, size in keys:
         eps = [e for e in episodes if e['mode'] == mode and e['world_size'] == size]
-        times = [e['elapsed_s'] for e in eps if e['success']]
+        times = [e['time_s'] for e in eps if e['success']]
         rows.append({
             'mode': mode,
             'world_size': size,
@@ -108,7 +125,7 @@ def _ci(values: list[float]) -> tuple[float, float]:
 
 
 def _times(episodes: list[dict], mode: str, size: float) -> list[float]:
-    return [e['elapsed_s'] for e in episodes
+    return [e['time_s'] for e in episodes
             if e['mode'] == mode and e['world_size'] == size and e['success']]
 
 
@@ -163,7 +180,7 @@ def _fmt(x: float, spec: str = '.1f') -> str:
 
 
 def print_tables(summary: list[dict], per_size: list[dict], change: dict | None) -> None:
-    print('\nCompletion time (sim s, completed episodes) and success rate')
+    print(f'\nCompletion time (sim s, {_time_label}; completed episodes) and success rate')
     print(f'{"method":<8}{"size":>6}{"dist":>6}{"n":>5}{"done":>6}{"success":>9}'
           f'{"mean":>9}{"std":>8}{"median":>9}{"min":>8}{"max":>8}')
     for r in summary:
@@ -238,7 +255,7 @@ def write_plots(out: Path, episodes: list[dict], summary: list[dict],
                        medianprops={'color': 'black'})
         ax.plot([], [], 's', color=colors[mode], label=mode)
     ax.set_xticks(range(len(sizes)), labels)
-    ax.set_ylabel('Completion time [sim s]')
+    ax.set_ylabel(f'Completion time [sim s], {_time_label}')
     ax.legend()
     ax.set_title('Completion time (completed episodes)')
     fig.tight_layout()
@@ -292,6 +309,10 @@ def main() -> int:
                              'runs to compare, e.g. classic runs and rl-eval runs.')
     parser.add_argument('--out', type=Path, default=PROJECT_ROOT / 'results' / 'analysis',
                         help='Output directory for CSV tables and plots')
+    parser.add_argument('--time', choices=sorted(TIME_COLUMNS), default='explore',
+                        help="Completion time: 'explore' = explore_s (without spin-up, "
+                             "default) or 'elapsed' = elapsed_s (launch to episode end). "
+                             "Old CSVs need the explore_s column (tools/measure_spinup.py merge).")
     parser.add_argument('--no-plots', action='store_true', help='Tables only')
     args = parser.parse_args()
 
@@ -301,9 +322,12 @@ def main() -> int:
         print('No result CSVs found.', file=sys.stderr)
         return 1
 
-    episodes, skipped = load_episodes(paths)
+    global _time_label
+    _time_label = TIME_LABELS[args.time]
+    episodes, skipped = load_episodes(paths, args.time)
     print(f'Read {len(episodes)} episodes from {len(paths)} file(s)'
-          + (f'; skipped {skipped} rows without world_size/elapsed_s' if skipped else ''))
+          + (f'; skipped {skipped} rows without world_size/{TIME_COLUMNS[args.time]}'
+             if skipped else ''))
     episodes = [e for e in episodes if e['mode'] in METHODS]
     if not episodes:
         print('No usable episodes.', file=sys.stderr)

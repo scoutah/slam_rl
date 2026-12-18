@@ -5,7 +5,7 @@ import shlex
 import sys
 import tempfile
 
-from ament_index_python import get_package_share_directory
+from ament_index_python import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     AppendEnvironmentVariable,
@@ -346,6 +346,18 @@ def map_merge_stack(spawns: list[tuple[float, float]], world_size: float,
     return [*static_tfs, merge]
 
 
+def workspace_root(package_prefix: str) -> Path:
+    """Colcon workspace root of an install prefix (isolated or merged layout).
+
+    ``<ws>/install/<pkg>`` (isolated) and ``<ws>/install`` (merged) both map to
+    ``<ws>``.
+    """
+    prefix = Path(package_prefix)
+    if prefix.parent.name == 'install':
+        return prefix.parent.parent
+    return prefix.parent
+
+
 def explorer_node(mode, use_sim_time, coverage_threshold, episode_file,
                   rl_eval=False) -> Node:
     """Standalone explorer node for the selected method.
@@ -560,15 +572,11 @@ def generate_launch_description():
         )
 
     # The RL agent needs PyTorch from the project-local .venv; inject its
-    # site-packages into PYTHONPATH. Resolve the workspace root from
-    # COLCON_PREFIX_PATH when the shell was sourced, else from this installed
-    # launch file's location (<ws>/install/tb3_slam/share/tb3_slam/launch/).
+    # site-packages into PYTHONPATH. The workspace root is the one tb3_slam is
+    # installed in – not the first COLCON_PREFIX_PATH entry, which is another
+    # workspace whenever one was sourced after this one (e.g. from ~/.bashrc).
     _py_ver = f'python{sys.version_info.major}.{sys.version_info.minor}'
-    _prefix = os.environ.get('COLCON_PREFIX_PATH', '').split(os.pathsep)[0]
-    if _prefix:
-        _ws_root = os.path.dirname(_prefix)
-    else:
-        _ws_root = str(Path(__file__).resolve().parents[5])
+    _ws_root = str(workspace_root(get_package_prefix('tb3_slam')))
     _venv_site = os.path.join(_ws_root, '.venv', 'lib', _py_ver, 'site-packages')
     if not os.path.isdir(_venv_site):
         print(

@@ -397,6 +397,16 @@ def test_resolve_persist_dir_colcon_prefix_first_of_many(tmp_path):
     assert resolve_persist_dir(env) == tmp_path / 'ws' / 'rl_data'
 
 
+def test_resolve_persist_dir_prefers_own_workspace_over_first(tmp_path):
+    # ~/.bashrc sourcing another workspace after this one puts it first.
+    import os
+    other = tmp_path / 'other' / 'install'
+    own = tmp_path / 'ws' / 'install'
+    (own / 'tb3_reinforced_exploration').mkdir(parents=True)
+    env = {'COLCON_PREFIX_PATH': os.pathsep.join([str(other), str(own)])}
+    assert resolve_persist_dir(env) == tmp_path / 'ws' / 'rl_data'
+
+
 def test_resolve_persist_dir_env_wins_over_colcon(tmp_path):
     env = {
         'SLAM_RL_DATA_DIR': str(tmp_path / 'explicit'),

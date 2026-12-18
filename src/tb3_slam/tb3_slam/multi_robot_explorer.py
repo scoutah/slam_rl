@@ -28,11 +28,13 @@ from rclpy.client import Client
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.task import Future
+from std_msgs.msg import Empty
 from tb3_slam.coverage_monitor import (
     check_coverage,
     DEFAULT_COVERAGE_THRESHOLD,
     load_expected_cells,
 )
+from tb3_slam.episode_manager import EXPLORATION_STARTED_QOS, EXPLORATION_STARTED_TOPIC
 from tb3_slam.frontier_utils import (
     centroids_from_map_debug,
     grid_to_world,
@@ -299,6 +301,11 @@ class MultiRobotExplorerNode(Node):
             OccupancyGrid, '/map', self._map_callback, map_qos,
         )
         self._viz_pub = self.create_publisher(MarkerArray, '/frontiers_viz', 10)
+        # One latched message on the first dispatched goal: episode_manager
+        # turns it into the episode's spin-up time and initial coverage.
+        self._started_pub = self.create_publisher(
+            Empty, EXPLORATION_STARTED_TOPIC, EXPLORATION_STARTED_QOS,
+        )
 
         self.create_timer(self.get_parameter('decision_period').value, self._decide)
         self.create_timer(1.0, self._supervise_goals)
@@ -607,6 +614,8 @@ class MultiRobotExplorerNode(Node):
             return
 
         now = self.get_clock().now().nanoseconds * 1e-9
+        if not self._ever_dispatched:
+            self._started_pub.publish(Empty())
         self._ever_dispatched = True
         io.goal_active = True
         io.current_goal = goal

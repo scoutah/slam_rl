@@ -109,6 +109,7 @@ python3 training_runner.py --mode rl --eval --episodes 30 --headless --randomize
 
 # 4) Auswertung (nur die Eval-CSVs übergeben, keine Trainings- oder Altläufer)
 python3 tools/analyze_results.py results/*-classic-*.csv results/*-rl-eval-*.csv
+#   Zeit = explore_s (ohne Spin-up, Standard); --time elapsed = ganze Episodendauer
 ```
 
 - **Archivierung:** `--save-worlds --worlds-dir <Ordner>` legt die Welten (SDF + `.meta.json`) unter
@@ -131,7 +132,9 @@ python3 tools/analyze_results.py results/*-classic-*.csv results/*-rl-eval-*.csv
 - **CSV-Auswahl:** Trainingsläufe heißen `…-rl-…` und gehören nicht in die Auswertung. Fehlgeschlagene
   oder alte Classic-CSVs vorher aus `results/` entfernen oder die Dateien einzeln angeben.
 - **Ausgabe:** `results/analysis/` mit `summary.csv`, `ratio.csv`, `ratio_change.csv` und den Plots
-  `completion_time.png`, `success_rate.png`, `time_ratio.png`. Kernergebnis ist das
+  `completion_time.png`, `success_rate.png`, `time_ratio.png`. Die Completionzeit ist `explore_s`
+  (Episodendauer minus Spin-up, ab dem ersten Ziel); `--time elapsed` rechnet mit `elapsed_s`. Alte CSVs
+  ohne `explore_s` vorher mit `tools/measure_spinup.py merge` ergänzen. Kernergebnis ist das
   RL/Classic-Zeitverhältnis je Größe und seine Änderung von 8 → 12 (Bootstrap-95 %-KI), nicht die
   absoluten Zeiten. Schließt das KI bei 12 × 12 die 1,0 ein, mehr Evalwelten (neuer Seed) ergänzen.
 - **Code testen:** vor dem echten Training mit Wegwerf-Verzeichnis, z. B.
@@ -185,9 +188,9 @@ Begründungen stehen als kurzer Kommentar im Code.
 | `tb3_slam/frontier_viz.py` | RViz-MarkerArray für Frontiers, Centroids und Roboterziele. |
 | `tb3_slam/information_gain.py` | Verdeckungsbewusster Informationsgewinn (`visible_information`, `InformationField`); von beiden Explorern genutzt. Ohne ROS. |
 | `tb3_slam/path_cost.py` | Schlüssel und Länge für den Nav2-Pfadkosten-Cache. Ohne ROS. |
-| `tb3_slam/multi_robot_explorer.py` | Basisnode `MultiRobotExplorerNode` + Typen (`Goal`, `RobotState`, `FrontierCandidate`, `IdleTracker`). Besitzt alle ROS-I/O: gemergte `/map`, TF-Buffer aus `/<ns>/tf[_static]`, Zielversand im `<ns>/map`-Frame, Zielüberwachung (Timeout max(45 s, Route / 0,1 m/s), kein Fortschritt 8 s → Recovery: Costmaps leeren → 0,3 m zurück → 90° drehen), Pfadkosten-Cache, Marker auf `/frontiers_viz`, `exhausted`-Erkennung. Hilfen für Subklassen: `candidates_for`, `path_cost`; Strategie über `select_goals` (oder eigenes `_decide`). |
+| `tb3_slam/multi_robot_explorer.py` | Basisnode `MultiRobotExplorerNode` + Typen (`Goal`, `RobotState`, `FrontierCandidate`, `IdleTracker`). Besitzt alle ROS-I/O: gemergte `/map`, TF-Buffer aus `/<ns>/tf[_static]`, Zielversand im `<ns>/map`-Frame, Zielüberwachung (Timeout max(45 s, Route / 0,1 m/s), kein Fortschritt 8 s → Recovery: Costmaps leeren → 0,3 m zurück → 90° drehen), Pfadkosten-Cache, Marker auf `/frontiers_viz`, `exhausted`-Erkennung, einmalig `/episode/exploration_started` beim ersten Zielversand. Hilfen für Subklassen: `candidates_for`, `path_cost`; Strategie über `select_goals` (oder eigenes `_decide`). |
 | `tb3_slam/coverage_monitor.py` | `timeout_for_world_size`, erwartete Zellen, Coverage. |
-| `tb3_slam/episode_manager.py` | Beendet die Episode auf der gemergten `/map` (Coverage, stuck, Timeout; erste 15 s ignoriert); schreibt `/tmp/slam_episode_done` (überschreibt keine vorhandene Datei) und jede Sekunde `….sim_s`; publiziert `/episode/coverage`. |
+| `tb3_slam/episode_manager.py` | Beendet die Episode auf der gemergten `/map` (Coverage, stuck, Timeout; erste 15 s ignoriert); schreibt `/tmp/slam_episode_done` (überschreibt keine vorhandene Datei) und jede Sekunde `….sim_s`; beim ersten Ziel (`/episode/exploration_started` vom Explorer) einmalig `….start` (JSON: Spin-up-Sim-s, Coverage vor dem Losfahren); publiziert `/episode/coverage`. |
 | `tb3_slam/cmd_vel_relay.py` | `/<ns>/cmd_vel_smoothed` (Twist) → `/<ns>/cmd_vel` (TwistStamped für die gz-Bridge); Kollisionsschutz: begrenzt die Vorwärts-/Rückwärtsgeschwindigkeit anhand von `/<ns>/scan` (Mate und Wände), stoppt bei fehlendem Scan. |
 | `tb3_slam/tf_relay.py` | Nur für RViz: spiegelt `/<ns>/tf` auf globales `/tf`. Der Explorer braucht es nicht. |
 | `tb3_slam/startup_spin.py` | Eine Drehung auf der Stelle (12,5 Sim-s, 0,5 rad/s) pro Roboter, erst nach dessen erster `/<ns>/map`: Cartographer verankert `<ns>/map` beim ersten Scan; drehte der Roboter da schon, war seine Karte gegenüber dem gierfreien Spawn-Offset verdreht (diagonale Geisterwände). Beendet sich danach. |
@@ -216,10 +219,11 @@ Begründungen stehen als kurzer Kommentar im Code.
 
 | Datei | Inhalt |
 |---|---|
-| `training_runner.py` | Episoden-Loop: Welt erzeugen/wiederverwenden, Launch mit `SLAM_WORLD_FILE`/`SLAM_SIM_SPEED`, auf `/tmp/slam_episode_done` warten, Prozesse beenden, CSV schreiben (Spalten u. a. `elapsed_s`, `reason`, `world_size`, `distribution` = ID für 8 m / OOD sonst). `--eval` (nur `--mode rl`) startet den RL-Explorer eingefroren, CSV heißt dann `…-rl-eval-…`; `--seed` macht die Weltfolge reproduzierbar. |
+| `training_runner.py` | Episoden-Loop: Welt erzeugen/wiederverwenden, Launch mit `SLAM_WORLD_FILE`/`SLAM_SIM_SPEED`, auf `/tmp/slam_episode_done` warten, Prozesse beenden, CSV schreiben (Spalten u. a. `elapsed_s`, `reason`, `world_size`, `distribution` = ID für 8 m / OOD sonst; am Ende `spinup_s` = Sim-s bis zum ersten Ziel, `initial_coverage` davor, `explore_s` = `elapsed_s − spinup_s`, `spinup_source` = `live`/`replay`). `--eval` (nur `--mode rl`) startet den RL-Explorer eingefroren, CSV heißt dann `…-rl-eval-…`; `--seed` macht die Weltfolge reproduzierbar. |
 | `tools/plot_training.py` | Liest `rl_data/training_log.csv` und `snapshots/ep_*/`, schreibt nach `rl_data/plots/` Lernkurven (`learning_curves.png`) und die Entwicklung über die Gewichts-Schnappschüsse (`snapshot_progression.png`, `snapshots.csv`). |
-| `tools/analyze_results.py` | Stdlib (+ optional matplotlib): liest Ergebnis-CSVs, schreibt nach `results/analysis/` Tabellen (`summary.csv`, `ratio.csv`, `ratio_change.csv`) und Plots (`completion_time`, `success_rate`, `time_ratio`): Zeit/Erfolgsrate je (Methode, Größe), RL/Classic-Verhältnis je Größe samt Änderung 8→12 (Bootstrap-95 %-KI). |
+| `tools/analyze_results.py` | Stdlib (+ optional matplotlib): liest Ergebnis-CSVs (Zeit = `explore_s`, `--time elapsed` für `elapsed_s`; erfolgreiche Zeilen ohne Zeitspalte werden übersprungen), schreibt nach `results/analysis/` Tabellen (`summary.csv`, `ratio.csv`, `ratio_change.csv`) und Plots (`completion_time`, `success_rate`, `time_ratio`): Zeit/Erfolgsrate je (Methode, Größe), RL/Classic-Verhältnis je Größe samt Änderung 8→12 (Bootstrap-95 %-KI). |
 | `tools/check_world_connectivity.py` | Offline (numpy): Konnektivität und Spawn-Erreichbarkeit für beide Größen. |
+| `tools/measure_spinup.py` | Nachmessung für alte CSVs ohne Spin-up-Spalten (sourced, laufende Sim): `measure` startet jede Zeile (gleiche Welt, Methode, Sim-Speed) nur bis zum ersten Ziel, Rohwerte nach `results/spinup/<csv>.spinup.csv` (fortsetzbar); nicht gespeicherte `--eval`-Welten werden durch die Welt derselben Episodennummer der mitübergebenen, seed-gleichen Classic-CSV ersetzt; `merge` hängt `spinup_s`, `initial_coverage`, `explore_s`, `spinup_source=replay` an die Original-CSVs an, ohne vorhandene Zellen zu ändern. |
 | `tools/profile_frontiers.py` | Benchmark der Frontier-Pipeline (System-Python, sourced); überschreibt `/tmp/slam_world_meta.json`. |
 | `tools/dump_map.py` | Speichert alle 10 s die gemergte `/map` + Roboterzellen als `.npz` (laufende Sim, sourced). |
 | `tools/analyze_map_dump.py` | Offline (numpy + pillow): Dump durch die Frontier-Pipeline, PNG-Rendering. |
@@ -230,7 +234,9 @@ Begründungen stehen als kurzer Kommentar im Code.
 - `/tmp/slam_world_meta.json` — `expected_traversable_cells`, `spawns`, `world_size`; vom Generator geschrieben, von `coverage_monitor` gelesen. Bei `--world` wird das `<world>.meta.json`-Sidecar hierher kopiert.
 - `/tmp/slam_episode_done` — Endgrund; von `episode_manager` oder Explorer (`exhausted`) geschrieben, vom Runner gelesen.
 - `/tmp/slam_episode_done.sim_s` — Sim-Sekunden seit Start; vom Runner für `elapsed_s` gelesen.
+- `/tmp/slam_episode_done.start` — JSON `{spinup_s, initial_coverage}` beim ersten Zielversand; von `episode_manager` geschrieben, vom Runner bzw. `tools/measure_spinup.py` gelesen.
+- `results/spinup/<csv>.spinup.csv` — Rohmessungen von `tools/measure_spinup.py measure` (eine Zeile pro Versuch, `status`).
 - `/tmp/slam_world_speed.sdf` — Weltkopie mit angepasstem Physik-Timing (nur bei `SLAM_SIM_SPEED` ≠ 1).
 - `/tmp/slam_map_dump/map_NNN.npz` — Ausgabe von `tools/dump_map.py`.
-- `results/<dd-mm-yyyy>-<mode>-<runid>.csv` — `;`-getrennt: `timestamp, episode, mode, reason, elapsed_s` (Sim-s)`, coverage, world, world_size, wall_s, sim_speed`.
+- `results/<dd-mm-yyyy>-<mode>-<runid>.csv` — `;`-getrennt: `timestamp, episode, mode, reason, elapsed_s` (Sim-s)`, coverage, world, world_size, wall_s, sim_speed, distribution, spinup_s, initial_coverage, explore_s, spinup_source`.
 - **In Git versioniert** (Ergebnisse des 8×8-Trainings, 150 Episoden): `worlds/train_8/` (140 Welten, SDF + `.meta.json`), `results/` (komplett, neue CSVs also auch), `rl_data/{agent.pt,mixer.pt,qmix_meta.pkl,training_log.csv}` und `rl_data/snapshots/`. Alles andere unter `worlds/` und `rl_data/` (u. a. `joint_replay.pkl`, `plots/`, `worlds/eval_*`) sowie `build/`, `install/`, `log/` ist gitignored; Details in `.gitignore`. Eval-Welten bei Bedarf dort freigeben.

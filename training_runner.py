@@ -32,6 +32,8 @@ from pathlib import Path
 EPISODE_FILE = Path('/tmp/slam_episode_done')
 # episode_manager mirrors its sim-time elapsed here (see EpisodeManager docstring).
 SIM_ELAPSED_FILE = Path(str(EPISODE_FILE) + '.sim_s')
+# episode_manager writes {"spinup_s", "initial_coverage"} here on the first goal dispatch.
+EXPLORE_START_FILE = Path(str(EPISODE_FILE) + '.start')
 SHUTDOWN_GRACE = 15      # seconds to wait for ros2 launch to exit cleanly
 INTER_EPISODE_PAUSE = 3  # seconds to wait after shutdown before next launch
 TRAIN_WORLD_SIZE = 8.0   # the RL policy is trained on this edge length (in-distribution)
@@ -208,6 +210,46 @@ def read_sim_elapsed(path: Path = SIM_ELAPSED_FILE) -> float | None:
         return None
 
 
+def read_explore_start(path: Path = EXPLORE_START_FILE) -> tuple[float | None, float | None]:
+    """``(spinup_s, initial_coverage)`` of the episode, ``None`` where unknown.
+
+    Spin-up is the sim time from launch until the explorer dispatched its first
+    goal (world, SLAM, Nav2 bring-up and the startup spin); the coverage is that
+    of the merged map at that moment, i.e. what the robots saw before driving.
+    """
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None, None
+    spinup = data.get('spinup_s')
+    coverage = data.get('initial_coverage')
+    return (float(spinup) if spinup is not None else None,
+            float(coverage) if coverage is not None else None)
+
+
+# Columns appended after the original ones, so older CSVs stay column-compatible.
+# ``spinup_source``: ``live`` = measured in this episode, ``replay`` = measured
+# afterwards by tools/measure_spinup.py on the same world.
+SPINUP_COLUMNS = ['spinup_s', 'initial_coverage', 'explore_s', 'spinup_source']
+
+
+def spinup_fields(
+    elapsed: float,
+    spinup: float | None,
+    initial_coverage: float | None,
+    source: str,
+) -> list[str]:
+    """CSV cells for :data:`SPINUP_COLUMNS`; ``explore_s`` = elapsed minus spin-up."""
+    if spinup is None:
+        return ['', f'{initial_coverage:.4f}' if initial_coverage is not None else '', '', '']
+    return [
+        f'{spinup:.1f}',
+        f'{initial_coverage:.4f}' if initial_coverage is not None else '',
+        f'{max(0.0, elapsed - spinup):.1f}',
+        source,
+    ]
+
+
 def append_result(
     result_file: Path,
     episode: int,
@@ -217,11 +259,15 @@ def append_result(
     world_file: Path | None = None,
     wall_s: float | None = None,
     sim_speed: float = 1.0,
+    spinup: float | None = None,
+    initial_coverage: float | None = None,
 ) -> None:
     """Append one episode result row to the CSV result file.
 
     ``elapsed`` is the episode duration in *simulation* seconds (the wall-clock
     value if the sim-time one was unavailable); ``wall_s`` is the real duration.
+    ``spinup`` (sim s until the first goal) and ``initial_coverage`` come from
+    :func:`read_explore_start`; ``explore_s`` = ``elapsed - spinup``.
     """
     try:
         coverage = _parse_coverage(reason)
@@ -233,7 +279,8 @@ def append_result(
             if write_header:
                 writer.writerow(['timestamp', 'episode', 'mode', 'reason',
                                  'elapsed_s', 'coverage', 'world', 'world_size',
-                                 'wall_s', 'sim_speed', 'distribution'])
+                                 'wall_s', 'sim_speed', 'distribution']
+                                + SPINUP_COLUMNS)
             writer.writerow([
                 datetime.now().isoformat(timespec='seconds'),
                 episode,
@@ -246,7 +293,7 @@ def append_result(
                 f'{wall_s:.1f}' if wall_s is not None else '',
                 f'{sim_speed:g}',
                 distribution_label(world_size),
-            ])
+            ] + spinup_fields(elapsed, spinup, initial_coverage, 'live'))
     except Exception as exc:
         print(f'[runner] ERROR writing result to {result_file}: {exc}', file=sys.stderr)
 
@@ -278,6 +325,24 @@ def build_launch_cmd(
     elif not rviz:
         cmd.append('rviz:=false')
     return cmd
+
+
+def start_launch(launch_cmd: list[str], world_file: Path, sim_speed: float) -> subprocess.Popen:
+    """Start ``ros2 launch`` on *world_file* in its own session, output filtered."""
+    # Pass world file to launch via environment variable
+    env = os.environ.copy()
+    env['SLAM_WORLD_FILE'] = str(world_file)
+    env['SLAM_SIM_SPEED'] = f'{sim_speed:g}'
+    _clean_fastdds_shm()
+    proc = subprocess.Popen(
+        launch_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        env=env,
+    )
+    start_filtered_readers(proc)
+    return proc
 
 
 def wait_for_episode_done(
@@ -427,26 +492,14 @@ def run(
 
         EPISODE_FILE.unlink(missing_ok=True)
         SIM_ELAPSED_FILE.unlink(missing_ok=True)
-
-        # Pass world file to launch via environment variable
-        env = os.environ.copy()
-        env['SLAM_WORLD_FILE'] = str(world_file)
-        env['SLAM_SIM_SPEED'] = f'{sim_speed:g}'
-        _clean_fastdds_shm()
+        EXPLORE_START_FILE.unlink(missing_ok=True)
 
         launch_cmd = build_launch_cmd(mode, EPISODE_FILE, threshold, headless, rviz,
                                       rl_eval)
         print(f'[runner] Launching: {" ".join(launch_cmd)}')
 
         ep_start = time.time()
-        proc = subprocess.Popen(
-            launch_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            env=env,
-        )
-        start_filtered_readers(proc)
+        proc = start_launch(launch_cmd, world_file, sim_speed)
 
         try:
             reason = wait_for_episode_done(EPISODE_FILE, proc)
@@ -469,10 +522,19 @@ def run(
             print('[runner] WARNING: no sim-time elapsed available, using wall time',
                   file=sys.stderr)
         elapsed = sim_s if sim_s is not None else wall_s
+        spinup, initial_coverage = read_explore_start()
+        if spinup is None:
+            print('[runner] WARNING: no spin-up recorded (no goal was ever dispatched?)',
+                  file=sys.stderr)
 
         print(f'[runner] Episode {episode} finished – reason="{reason}", '
-              f'elapsed={elapsed:.1f}s sim, {wall_s:.1f}s wall')
-        stats.append({'episode': episode, 'reason': reason, 'elapsed': elapsed})
+              f'elapsed={elapsed:.1f}s sim, {wall_s:.1f}s wall'
+              + (f', spin-up={spinup:.1f}s sim, exploring={elapsed - spinup:.1f}s sim'
+                 if spinup is not None else '')
+              + (f', initial coverage={initial_coverage:.1%}'
+                 if initial_coverage is not None else ''))
+        stats.append({'episode': episode, 'reason': reason, 'elapsed': elapsed,
+                      'spinup': spinup})
 
         kill_launch(proc)
         if reason.startswith('exhausted'):
@@ -480,7 +542,8 @@ def run(
             if kept is not None:
                 print(f'[runner] Exhausted – world kept for re-run: {kept}')
         append_result(result_file, episode, mode, reason, elapsed, world_file,
-                      wall_s=wall_s, sim_speed=sim_speed)
+                      wall_s=wall_s, sim_speed=sim_speed, spinup=spinup,
+                      initial_coverage=initial_coverage)
         print(f'[runner] Result appended to {result_file}')
         print(f'[runner] Simulation stopped. Waiting {INTER_EPISODE_PAUSE}s …')
         time.sleep(INTER_EPISODE_PAUSE)
@@ -490,6 +553,10 @@ def run(
     print(f'  Episodes  : {len(stats)}')
     avg_time = sum(s['elapsed'] for s in stats) / len(stats)
     print(f'  Avg time  : {avg_time:.1f}s (sim time)')
+    spinups = [s['spinup'] for s in stats if s['spinup'] is not None]
+    if spinups:
+        avg_spinup = sum(spinups) / len(spinups)
+        print(f'  Avg spin-up: {avg_spinup:.1f}s (sim time, launch → first goal)')
     timeouts = sum(1 for s in stats if 'timeout' in s['reason'])
     print(f'  Timeouts  : {timeouts}/{len(stats)}')
     stuck = sum(1 for s in stats if 'stuck' in s['reason'])

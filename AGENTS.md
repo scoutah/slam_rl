@@ -39,7 +39,10 @@ the episode timeout is **not** configurable (`coverage_monitor.timeout_for_world
 900 s @12 m) and all episode times are **sim time**; `--world-size` conflicts with `--world`;
 without `--randomize-worlds` one world is reused; `--sim-speed` / `SLAM_SIM_SPEED` patches Gazebo
 timing via `/tmp/slam_world_speed.sdf` (`utils.apply_sim_speed`); the CSV's `elapsed_s` is sim seconds
-(from `/tmp/slam_episode_done.sim_s`), next to `world_size`, `wall_s`, `sim_speed`.
+(from `/tmp/slam_episode_done.sim_s`), next to `world_size`, `wall_s`, `sim_speed`; trailing columns
+`spinup_s` (sim s launch → first dispatched goal, via `/episode/exploration_started` →
+episode_manager → `….start`), `initial_coverage`, `explore_s` = `elapsed_s − spinup_s`, `spinup_source`
+(`live`, or `replay` when backfilled by `tools/measure_spinup.py`).
 
 ## Architecture
 

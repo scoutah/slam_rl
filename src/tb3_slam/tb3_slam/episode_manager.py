@@ -1,11 +1,13 @@
 """Watch the merged map and signal episode end on coverage, stuck or timeout."""
+import json
 import os
 from pathlib import Path
 
 from nav_msgs.msg import OccupancyGrid
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float32
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import Empty, Float32
 
 from tb3_slam.coverage_monitor import (
     check_coverage,
@@ -15,6 +17,15 @@ from tb3_slam.coverage_monitor import (
 
 
 SIM_ELAPSED_SUFFIX = '.sim_s'
+# JSON {"spinup_s", "initial_coverage"} written once the explorer dispatches its first goal.
+EXPLORE_START_SUFFIX = '.start'
+# Published once (latched) by the explorer base on its first goal dispatch.
+EXPLORATION_STARTED_TOPIC = '/episode/exploration_started'
+EXPLORATION_STARTED_QOS = QoSProfile(
+    depth=1,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    reliability=ReliabilityPolicy.RELIABLE,
+)
 
 
 class EpisodeManager(Node):
@@ -30,6 +41,11 @@ class EpisodeManager(Node):
     clock, i.e. *simulation* time under ``use_sim_time``, so they mean the same
     thing whatever real-time factor Gazebo achieves.  The current sim-time
     elapsed is mirrored to ``<episode_file>.sim_s`` for the runner.
+
+    Spin-up (launch → first goal) is reported separately: when the explorer
+    publishes on ``/episode/exploration_started`` (first dispatched goal), the
+    elapsed time and the coverage of the latest merged map at that moment are
+    written once as JSON to ``<episode_file>.start``.
 
     Published topics:
       /episode/coverage  (std_msgs/Float32)  – current coverage [0, 1]
@@ -69,10 +85,15 @@ class EpisodeManager(Node):
             self.get_logger().info(f'Expected traversable cells: {self._expected_cells}')
 
         self.sim_elapsed_file: str = self.episode_file + SIM_ELAPSED_SUFFIX
+        self.explore_start_file: str = self.episode_file + EXPLORE_START_SUFFIX
         self._start_time: float = self._now()
         self._done: bool = False
         self._last_coverage: float = 0.0
         self._last_coverage_change_time: float = self._now()
+        # Latest /map, kept even during the warm-up grace so the coverage at the
+        # first goal dispatch is known however early that happens.
+        self._latest_map: OccupancyGrid | None = None
+        self._explore_started: bool = False
 
         # A file present at startup is always stale (this node is its sole
         # writer); leaving it makes explorers terminate instantly on the first
@@ -82,6 +103,10 @@ class EpisodeManager(Node):
         self._coverage_pub = self.create_publisher(Float32, '/episode/coverage', 10)
 
         self.create_subscription(OccupancyGrid, '/map', self._map_callback, 10)
+        self.create_subscription(
+            Empty, EXPLORATION_STARTED_TOPIC, self._exploration_started_callback,
+            EXPLORATION_STARTED_QOS,
+        )
 
         # Watchdog (sim-time timer): timeout check every 10 sim-s.
         self.create_timer(10.0, self._timeout_check)
@@ -101,6 +126,7 @@ class EpisodeManager(Node):
     # ------------------------------------------------------------------
 
     def _map_callback(self, msg: OccupancyGrid) -> None:
+        self._latest_map = msg
         if self._done:
             return
 
@@ -140,6 +166,26 @@ class EpisodeManager(Node):
             elapsed = self._elapsed()
             self._signal_done(reason=f'coverage={coverage:.1%}', elapsed=elapsed)
 
+    def _exploration_started_callback(self, _msg: Empty) -> None:
+        """Record spin-up time and pre-exploration coverage (first goal dispatched)."""
+        if self._explore_started:
+            return
+        self._explore_started = True
+        spinup = self._elapsed()
+        coverage = None
+        if self._latest_map is not None:
+            expected = (self._expected_cells if self._expected_cells > 0
+                        else len(self._latest_map.data))
+            coverage, _known = check_coverage(self._latest_map, expected)
+        self.get_logger().info(
+            f'Exploration started – spin-up {spinup:.1f}s, initial coverage '
+            + (f'{coverage:.1%}' if coverage is not None else 'n/a (no map yet)')
+        )
+        tmp = self.explore_start_file + '.tmp'
+        Path(tmp).write_text(json.dumps(
+            {'spinup_s': round(spinup, 3), 'initial_coverage': coverage}))
+        os.replace(tmp, self.explore_start_file)
+
     def _timeout_check(self) -> None:
         if self._done:
             return
@@ -173,6 +219,7 @@ class EpisodeManager(Node):
                 f'Removed stale episode file {self.episode_file}'
             )
         Path(self.sim_elapsed_file).unlink(missing_ok=True)
+        Path(self.explore_start_file).unlink(missing_ok=True)
 
     def _signal_done(self, *, reason: str, elapsed: float) -> None:
         self._done = True

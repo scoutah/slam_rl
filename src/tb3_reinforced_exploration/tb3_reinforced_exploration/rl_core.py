@@ -16,6 +16,7 @@ import random
 import numpy as np
 
 FEATURE_DIM = 3             # legacy rl_agent: [group_size_norm, path_length_norm, coverage]
+_PACKAGE = 'tb3_reinforced_exploration'   # locates this workspace in COLCON_PREFIX_PATH
 
 REPLAY_CAPACITY = 50_000
 BATCH_SIZE = 64
@@ -354,7 +355,9 @@ def resolve_persist_dir(environ: dict | None = None,
                         cwd: Path | None = None) -> Path:
     """Locate the model/replay/meta dir.
 
-    SLAM_RL_DATA_DIR wins; else <ws>/rl_data via COLCON_PREFIX_PATH; else
+    SLAM_RL_DATA_DIR wins; else <ws>/rl_data of the COLCON_PREFIX_PATH entry this
+    package is installed in (the first entry may be another workspace sourced
+    after this one, e.g. from ~/.bashrc), falling back to the first entry; else
     ./rl_data. environ/cwd injectable for tests.
     """
     env = os.environ if environ is None else environ
@@ -363,11 +366,12 @@ def resolve_persist_dir(environ: dict | None = None,
     if env_dir:
         return Path(env_dir).expanduser()
 
-    prefix_path = env.get('COLCON_PREFIX_PATH', '')
-    if prefix_path:
-        first_prefix = prefix_path.split(os.pathsep)[0]
-        ws_root = Path(first_prefix).parent
-        return ws_root / 'rl_data'
+    prefixes = [Path(p) for p in env.get('COLCON_PREFIX_PATH', '').split(os.pathsep) if p]
+    if prefixes:
+        own = next((p for p in prefixes
+                    if (p / _PACKAGE).is_dir() or (p / 'share' / _PACKAGE).is_dir()),
+                   prefixes[0])
+        return own.parent / 'rl_data'
 
     base = Path.cwd() if cwd is None else cwd
     return base / 'rl_data'
